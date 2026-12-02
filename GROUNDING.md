@@ -10,12 +10,17 @@ assumed, or carried in from outside this Snowflake account.
 | `SNOWFLAKE.LOCAL.AI_OBSERVABILITY_EVENTS` | agent turns, spans, tokens, feedback, search requests | flat real-time view, filtered to `object.type = 'CORTEX AGENT'` |
 | `SNOWFLAKE.ACCOUNT_USAGE.CORTEX_REST_API_RATE_LIMIT_POLICIES` | per-model TPM and RPM ceilings | refreshed every run into `FLEET_RATE_LIMITS` with `SOURCE = 'account_view'` |
 | `SHOW AGENTS IN ACCOUNT` | agent inventory, display name, profile colour, owner | so zero-traffic agents still appear on the hex panel |
-| Named limits | Agent API 500 RPM, Search 20 QPS / service, 140 QPS / account | seeded with explicit `SOURCE` provenance, surfaced in the UI as a badge |
+| Named limits | Agent API 1,000 RPM (500-request burst), Search 20 QPS / service, 140 QPS / account | seeded with explicit `SOURCE` provenance, surfaced in the UI as a badge |
 
-The Agent API cap carries `SOURCE = 'internal_verified'` rather than
-`public_docs`, and the UI badge reads `INTERNAL`, because it is verified from
-internal guidance and is not currently in the public rate-limit documentation.
-It is modelled as a first-class ceiling, not a constant in application code.
+The Agent API limit carries `SOURCE = 'public_docs'` and the UI badge reads
+`DOCS`. Snowflake documents a default of 1,000 requests per minute per account
+with a 500-request burst, shared by all agents, and each `agent:run` counts once
+regardless of tool calls
+([Cortex Agents rate limits](https://docs.snowflake.com/en/user-guide/snowflake-cortex/cortex-agents#rate-limits)).
+This replaces an earlier 500 RPM figure taken from internal guidance. Snowflake
+raises the limit per account on request, so an account with a raised limit
+should change the seed in `REFRESH_FLEET_OBSERVABILITY`. It is modelled as a
+first-class ceiling, not a constant in application code.
 
 ### Derived from the starter SQL
 

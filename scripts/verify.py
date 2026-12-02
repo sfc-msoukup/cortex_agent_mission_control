@@ -207,8 +207,8 @@ st, d = get("/api/limits?window=30d")
 check("status", st == 200 and "error" not in d, d.get("error", ""))
 a = d["agentApi"]
 print(f"     agentApi  peak={a['peakRpm']} limit={a['rpmLimit']} pct={a['pctRpm']} source={a['source']}")
-check("agent api limit == 500", a["rpmLimit"] == 500)
-check("agent api source == internal_verified", a["source"] == "internal_verified")
+check("agent api limit == 1000", a["rpmLimit"] == 1000)
+check("agent api source == public_docs", a["source"] == "public_docs")
 sa = d["searchAccount"]
 print(f"     searchAcct peak={sa['peakQps']} limit={sa['limitQps']} pct={sa['pctOfLimit']}")
 check("search account limit == 140", sa["limitQps"] == 140)
@@ -234,7 +234,7 @@ for w in ["90d", "180d", "365d"]:
         st == 200 and "error" not in dl,
         f"models={len(ms)} searchSvc={len(dl['searchServices'])} agentApiPeakRpm={a['peakRpm']} pct={a['pctRpm']}",
     )
-    check(f"  agent api still 500 ({w})", a["rpmLimit"] == 500)
+    check(f"  agent api still 1000 ({w})", a["rpmLimit"] == 1000)
     check(f"  every model has TPM limit ({w})", all(m["tpmLimit"] > 0 for m in ms))
     check(f"  peak >= p50 per model ({w})", all(m["peakTpm"] >= m["p50Tpm"] for m in ms))
     check(f"  no negative pct ({w})", all(m["pctTpm"] >= 0 for m in ms))
@@ -265,7 +265,7 @@ def _pct_reconstructs(points, limit, key="peak", tol=0.15):
 ag = dt["agentApi"]
 print(f"     agentApi   limit={ag['limit']} pts={len(ag['points'])} "
       f"peak={max((p['peak'] for p in ag['points']), default=0)}")
-check("agent api trend limit == 500", ag["limit"] == 500)
+check("agent api trend limit == 1000", ag["limit"] == 1000)
 check("agent api buckets strictly increasing", _mono(ag["points"]))
 check("agent api pct reconstructs", _pct_reconstructs(ag["points"], ag["limit"]))
 check("agent api peak >= p50 per bucket", all(p["peak"] >= p["p50"] for p in ag["points"]))

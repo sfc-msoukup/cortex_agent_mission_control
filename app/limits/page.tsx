@@ -234,7 +234,7 @@ export default function LimitsPage() {
       {/* ---------- ceiling 1: Agent API RPM ---------- */}
       <Panel
         title={`Agent API · requests per minute over time · ${win.toUpperCase()}`}
-        hint="Peak agent requests in any single minute of each bucket, against the account-wide Agent API cap. This ceiling applies in addition to the orchestration model's own limits."
+        hint="Peak agent requests in any single minute of each bucket, against the account-wide Cortex Agents REST API limit (docs default: 1,000/min with a 500-request burst, shared by all agents). Each agent:run counts once, regardless of tool calls."
         right={<SourceBadge source={agentApi?.source ?? null} />}
       >
         {agentPoints.length === 0 ? (
@@ -242,7 +242,7 @@ export default function LimitsPage() {
         ) : (
           <CeilingTrend
             points={agentPoints}
-            limit={agentApi?.limit ?? 500}
+            limit={agentApi?.limit ?? 1000}
             unit="RPM"
             window={win}
             warnPct={warnPct}

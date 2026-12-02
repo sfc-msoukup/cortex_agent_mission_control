@@ -602,9 +602,10 @@ ORDER BY PCT_TPM_USED DESC NULLS LAST, TOTAL_TOKENS DESC`;
 }
 
 /**
- * Agent API saturation against the 500 RPM account cap. This is a separate,
- * simultaneously-applicable ceiling: an agent request is throttled if EITHER
- * this cap or the orchestration model's per-model limit is breached.
+ * Agent API saturation against the Cortex Agents REST API request limit
+ * (documented default: 1,000 requests per minute per account, 500-request
+ * burst, shared by every agent). Each agent:run counts once regardless of how
+ * many tool calls it makes.
  */
 export function qAgentApiSaturation(w: WindowKey, excludeEval: boolean): string {
   return `

@@ -529,14 +529,14 @@ export default function FleetHome() {
           label="Agent API · requests per minute"
           pct={agentApi?.pctRpm ?? 0}
           peak={agentApi?.peakRpm ?? 0}
-          limit={agentApi?.rpmLimit ?? 500}
+          limit={agentApi?.rpmLimit ?? 1000}
           p50={agentApi?.p50Rpm}
           p99={agentApi?.p99Rpm}
           unit="Account-wide cap across every Cortex Agent."
           source={agentApi?.source}
           warnPct={warnPct}
           pagePct={pagePct}
-          note="Applies in addition to the orchestration model's own limits."
+          note="Each agent:run counts once, regardless of tool calls. Docs default: 1,000/min with a 500-request burst."
         />
 
         <SaturationGauge

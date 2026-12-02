@@ -86,7 +86,7 @@ export async function GET(req: Request) {
         pctTpm: num(r.PCT_TPM_USED),
         pctRpm: num(r.PCT_RPM_USED),
       })),
-      // Ceiling 2: Agent API request cap. Applies simultaneously with ceiling 1.
+      // Ceiling 2: Cortex Agents REST API request limit, shared by every agent.
       agentApi: {
         rpmLimit: num(a.RPM_LIMIT),
         source: str(a.SOURCE),

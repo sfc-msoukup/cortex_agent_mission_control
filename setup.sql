@@ -537,8 +537,10 @@ BEGIN
     FROM SNOWFLAKE.ACCOUNT_USAGE.CORTEX_REST_API_RATE_LIMIT_POLICIES
     WHERE TPM IS NOT NULL
     UNION ALL
-    SELECT 'AGENT_API', 'ALL_AGENTS', 'RPM', 500, 'internal_verified',
-           'Cortex Agent API cap: 500 requests per account per minute. Applies in addition to per-model Cortex REST API limits.'
+    -- Documented default (docs: cortex-agents#rate-limits). Snowflake raises
+    -- this per account on request, so seed the raised value here if yours differs.
+    SELECT 'AGENT_API', 'ALL_AGENTS', 'RPM', 1000, 'public_docs',
+           'Cortex Agents REST API default: 1,000 requests per minute per account, 500-request burst, shared by all agents. Each agent:run counts once regardless of tool calls. CoWork requests are limited separately.'
     UNION ALL
     SELECT 'SEARCH_SERVICE', 'PER_SERVICE', 'QPS', 20, 'public_docs',
            'Cortex Search: 20 QPS per single search service'
