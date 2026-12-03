@@ -26,6 +26,10 @@
      views are required - CORTEX_AGENT_USAGE_HISTORY explicitly EXCLUDES CoWork
      traffic, which lands in SNOWFLAKE_COWORK_USAGE_HISTORY, and in this account
      the split is 159 turns each, so either view alone understates cost by ~50%.
+   - CoWork profiles (agents with an agent_router tool) put a profile root turn
+     AND a sub-agent root turn in the same trace for every routed question. Each
+     question is counted once, at the sub-agent; the profile's cost, tokens and
+     feedback for that question move to the sub-agent. See 3a-ii and 3b-ii.
 
    WHY THE DERIVED TABLES USE INSERT OVERWRITE, NOT CREATE OR REPLACE
    Each FLEET_* table is built into a TEMPORARY staging table, then loaded with
@@ -155,6 +159,9 @@ DECLARE
     n_search   INT;
     n_feedback INT;
     n_cost     INT;
+    n_routes   INT;
+    agent_fqn_plain  STRING;
+    agent_fqn_quoted STRING;
 BEGIN
 
     -- Pin the schema so this procedure is independent of the caller's session
@@ -178,8 +185,40 @@ BEGIN
         "created_on"::TIMESTAMP_LTZ AS created_on
     FROM TABLE(RESULT_SCAN(LAST_QUERY_ID()));
 
+    -- 3a-ii. CoWork profiles. A profile is an agent whose spec carries an
+    --     agent_router tool; SHOW AGENTS does not expose the spec, so each agent
+    --     is DESCRIBEd. Detected from the spec rather than the PROFILES schema
+    --     because profiles can be created in any schema. Runtime spans cannot be
+    --     used instead: a routing turn emits no agent_router tool span (verified
+    --     on DEFAULT_PROFILE - its spans show only web_search / ask_user_question).
+    --     Per-agent EXCEPTION so one agent the caller cannot DESCRIBE leaves that
+    --     agent unclassified instead of aborting the refresh.
+    CREATE OR REPLACE TEMPORARY TABLE _agent_specs (agent_fqn STRING, agent_spec VARIANT);
+    LET agent_cur CURSOR FOR SELECT agent_database, agent_schema, agent_name FROM _agents_raw;
+    FOR a IN agent_cur DO
+        agent_fqn_plain := a.agent_database || '.' || a.agent_schema || '.' || a.agent_name;
+        agent_fqn_quoted := '"' || REPLACE(a.agent_database, '"', '""') || '"."'
+                         || REPLACE(a.agent_schema, '"', '""') || '"."'
+                         || REPLACE(a.agent_name, '"', '""') || '"';
+        BEGIN
+            EXECUTE IMMEDIATE 'DESCRIBE AGENT ' || agent_fqn_quoted;
+            INSERT INTO _agent_specs
+            SELECT :agent_fqn_plain, TRY_PARSE_JSON("agent_spec")
+            FROM TABLE(RESULT_SCAN(LAST_QUERY_ID()));
+        EXCEPTION
+            WHEN OTHER THEN
+                NULL;
+        END;
+    END FOR;
+
+    CREATE OR REPLACE TEMPORARY TABLE _profile_agents AS
+    SELECT DISTINCT s.agent_fqn
+    FROM _agent_specs s,
+         LATERAL FLATTEN(INPUT => s.agent_spec['tools']) t
+    WHERE t.value['tool_spec']['type']::STRING = 'agent_router';
+
     -- 3b. Normalised event base. One pass over the flat view.
-    CREATE OR REPLACE TEMPORARY TABLE _ev AS
+    CREATE OR REPLACE TEMPORARY TABLE _ev_raw AS
     SELECT
         TIMESTAMP                                                     AS ts,
         START_TIMESTAMP                                               AS start_ts,
@@ -201,6 +240,85 @@ BEGIN
       AND COALESCE(RECORD_ATTRIBUTES['ai.observability.span_type']::STRING, '')
             NOT IN ('eval_root', 'eval', 'cortex_agent_ground_truth')
       AND RECORD['name']::STRING IS NOT NULL;
+
+    -- 3b-ii. Profile routing. A question asked through a CoWork profile emits
+    --     TWO root turns in the SAME trace_id: one for the profile and one for
+    --     the sub-agent it routed to, each with its own request_id. The sub-agent
+    --     root does not parent onto any profile span - the shared trace_id is the
+    --     only link in the event data (verified on DEFAULT_PROFILE -> DONOR_360).
+    --     Counting both double-counts every routed question.
+    --
+    --     Rule: count the question once, at the sub-agent. A profile root turn is
+    --     dropped when its trace also holds a sub-agent root turn, and the
+    --     profile's own work in that trace (its routing/synthesis LLM spans, its
+    --     cost, the user's feedback on the answer it returned) is re-attributed to
+    --     that sub-agent - nothing is deleted, so fleet totals stay exact. A
+    --     profile turn with no sub-agent in its trace (answered directly, e.g. via
+    --     web search) is kept under the profile.
+    --
+    --     When one profile turn routes to more than one sub-agent, the profile's
+    --     work goes to the first sub-agent to start; each sub-agent turn still
+    --     counts as its own turn.
+    CREATE OR REPLACE TEMPORARY TABLE _routes AS
+    WITH roots AS (
+        SELECT
+            e.trace_id,
+            e.start_ts,
+            e.agent_database, e.agent_schema, e.agent_name,
+            e.agent_database || '.' || e.agent_schema || '.' || e.agent_name AS agent_fqn,
+            e.ra['snow.ai.observability.agent.request_id']::STRING AS request_id,
+            e.ra['ai.observability.record_id']::STRING            AS record_id,
+            (p.agent_fqn IS NOT NULL)                              AS is_profile
+        FROM _ev_raw e
+        LEFT JOIN _profile_agents p
+          ON p.agent_fqn = e.agent_database || '.' || e.agent_schema || '.' || e.agent_name
+        WHERE e.span_name = 'AgentV2RequestResponseInfo'
+    ),
+    sub AS (
+        SELECT
+            trace_id,
+            MIN_BY(agent_database, start_ts) AS agent_database,
+            MIN_BY(agent_schema,   start_ts) AS agent_schema,
+            MIN_BY(agent_name,     start_ts) AS agent_name,
+            MIN_BY(agent_fqn,      start_ts) AS agent_fqn,
+            MIN_BY(request_id,     start_ts) AS request_id
+        FROM roots
+        WHERE NOT is_profile
+        GROUP BY trace_id
+    )
+    SELECT
+        p.trace_id,
+        p.agent_fqn       AS profile_fqn,
+        p.request_id      AS profile_request_id,
+        p.record_id       AS profile_record_id,
+        s.agent_database  AS routed_database,
+        s.agent_schema    AS routed_schema,
+        s.agent_name      AS routed_name,
+        s.agent_fqn       AS routed_fqn,
+        s.request_id      AS routed_request_id
+    FROM roots p
+    JOIN sub s ON s.trace_id = p.trace_id
+    WHERE p.is_profile;
+
+    -- Profile spans in a routed trace are relabelled to the routed sub-agent;
+    -- the profile's root span is flagged so 3c drops it as a turn. Spans in
+    -- profile traces that did NOT route keep the profile's identity.
+    CREATE OR REPLACE TEMPORARY TABLE _ev AS
+    SELECT
+        e.ts, e.start_ts, e.trace_id, e.span_id, e.parent_span_id, e.span_name,
+        e.otel_status, e.ra, e.rsa, e.val, e.span_type,
+        COALESCE(r.routed_database, e.agent_database) AS agent_database,
+        COALESCE(r.routed_schema,   e.agent_schema)   AS agent_schema,
+        COALESCE(r.routed_name,     e.agent_name)     AS agent_name,
+        e.is_eval_run,
+        (r.trace_id IS NOT NULL)                      AS is_routed_profile_span
+    FROM _ev_raw e
+    LEFT JOIN _routes r
+      ON r.trace_id = e.trace_id
+     AND r.profile_fqn = e.agent_database || '.' || e.agent_schema || '.' || e.agent_name;
+
+    CREATE TABLE IF NOT EXISTS FLEET_PROFILE_ROUTES LIKE _routes;
+    INSERT OVERWRITE INTO FLEET_PROFILE_ROUTES SELECT * FROM _routes;
 
     -- 3c. Turns. Grain: one row per agent turn.
     --     AgentV2RequestResponseInfo is the root span: it is the only span
@@ -229,6 +347,9 @@ BEGIN
             ra['ai.observability.record_root.output']::STRING       AS output_text
         FROM _ev
         WHERE span_name = 'AgentV2RequestResponseInfo'
+          -- The routed profile's root turn: the same question is counted once,
+          -- at the sub-agent's root turn in this trace (see 3b-ii).
+          AND NOT is_routed_profile_span
     ),
     -- Tool-level failures rolled up per trace. A turn can report 200 overall
     -- while an individual tool failed, so these are tracked separately and
@@ -416,26 +537,47 @@ BEGIN
 
     -- 3f. Feedback. categories is an open set: no enumeration is documented,
     --     so values are discovered at query time rather than mapped to an enum.
+    --     Users rate the answer the profile returned, so feedback on a routed
+    --     question lands on the profile's request; it is re-attributed to the
+    --     routed sub-agent (3b-ii) rather than dropped. record_id is kept as the
+    --     original feedback event's id.
     CREATE OR REPLACE TEMPORARY TABLE _new_feedback AS
+    WITH fb AS (
+        SELECT
+            RECORD_ATTRIBUTES['snow.ai.observability.database.name']::STRING AS agent_database,
+            RECORD_ATTRIBUTES['snow.ai.observability.schema.name']::STRING   AS agent_schema,
+            RECORD_ATTRIBUTES['snow.ai.observability.object.name']::STRING   AS agent_name,
+            TIMESTAMP                                                        AS feedback_ts,
+            RECORD_ATTRIBUTES['ai.observability.record_id']::STRING           AS record_id,
+            RECORD_ATTRIBUTES['snow.ai.observability.agent.thread_id']::STRING AS thread_id,
+            RECORD_ATTRIBUTES['snow.ai.observability.user.name']::STRING       AS user_name,
+            RECORD_ATTRIBUTES['snow.ai.observability.role.name']::STRING       AS role_name,
+            IFF(IS_NULL_VALUE(VALUE['feedback_message']), NULL,
+                VALUE['feedback_message'])::STRING                            AS feedback_message,
+            (VALUE['positive']::STRING = 'true')                              AS is_positive,
+            IFF(IS_NULL_VALUE(VALUE['categories']), NULL,
+                VALUE['categories'])                                          AS categories
+        FROM SNOWFLAKE.LOCAL.AI_OBSERVABILITY_EVENTS
+        WHERE RECORD['name']::STRING = 'CORTEX_AGENT_FEEDBACK'
+    )
     SELECT
-        RECORD_ATTRIBUTES['snow.ai.observability.database.name']::STRING AS agent_database,
-        RECORD_ATTRIBUTES['snow.ai.observability.schema.name']::STRING   AS agent_schema,
-        RECORD_ATTRIBUTES['snow.ai.observability.object.name']::STRING   AS agent_name,
-        RECORD_ATTRIBUTES['snow.ai.observability.database.name']::STRING || '.' ||
-        RECORD_ATTRIBUTES['snow.ai.observability.schema.name']::STRING   || '.' ||
-        RECORD_ATTRIBUTES['snow.ai.observability.object.name']::STRING   AS agent_fqn,
-        TIMESTAMP                                                        AS feedback_ts,
-        RECORD_ATTRIBUTES['ai.observability.record_id']::STRING           AS record_id,
-        RECORD_ATTRIBUTES['snow.ai.observability.agent.thread_id']::STRING AS thread_id,
-        RECORD_ATTRIBUTES['snow.ai.observability.user.name']::STRING       AS user_name,
-        RECORD_ATTRIBUTES['snow.ai.observability.role.name']::STRING       AS role_name,
-        IFF(IS_NULL_VALUE(VALUE['feedback_message']), NULL,
-            VALUE['feedback_message'])::STRING                            AS feedback_message,
-        (VALUE['positive']::STRING = 'true')                              AS is_positive,
-        IFF(IS_NULL_VALUE(VALUE['categories']), NULL,
-            VALUE['categories'])                                          AS categories
-    FROM SNOWFLAKE.LOCAL.AI_OBSERVABILITY_EVENTS
-    WHERE RECORD['name']::STRING = 'CORTEX_AGENT_FEEDBACK';
+        COALESCE(r.routed_database, fb.agent_database) AS agent_database,
+        COALESCE(r.routed_schema,   fb.agent_schema)   AS agent_schema,
+        COALESCE(r.routed_name,     fb.agent_name)     AS agent_name,
+        COALESCE(r.routed_fqn,
+                 fb.agent_database || '.' || fb.agent_schema || '.' || fb.agent_name) AS agent_fqn,
+        fb.feedback_ts,
+        fb.record_id,
+        fb.thread_id,
+        fb.user_name,
+        fb.role_name,
+        fb.feedback_message,
+        fb.is_positive,
+        fb.categories
+    FROM fb
+    LEFT JOIN _routes r
+      ON r.profile_record_id = fb.record_id
+     AND r.profile_fqn = fb.agent_database || '.' || fb.agent_schema || '.' || fb.agent_name;
     CREATE TABLE IF NOT EXISTS FLEET_FEEDBACK LIKE _new_feedback;
     INSERT OVERWRITE INTO FLEET_FEEDBACK SELECT * FROM _new_feedback;
 
@@ -486,7 +628,11 @@ BEGIN
         a.agent_database || '.' || a.agent_schema || '.' || a.agent_name AS agent_fqn,
         a.agent_owner,
         a.agent_comment,
-        COALESCE(a.profile_json['display_name']::STRING, a.agent_name)   AS display_name,
+        -- Profiles stay in the inventory so questions they answered directly
+        -- remain visible; the suffix tells them apart from the agents they route
+        -- to, since their routed traffic is counted under those agents (3b-ii).
+        COALESCE(a.profile_json['display_name']::STRING, a.agent_name)
+            || IFF(pa.agent_fqn IS NOT NULL, ' (CoWork profile)', '')    AS display_name,
         a.profile_json['color']::STRING                                  AS profile_color,
         a.created_on,
         COALESCE(act.turns_total, 0)      AS turns_total,
@@ -497,7 +643,9 @@ BEGIN
         COALESCE(act.distinct_users, 0)   AS distinct_users
     FROM _agents_raw a
     LEFT JOIN activity act
-      ON act.agent_fqn = a.agent_database || '.' || a.agent_schema || '.' || a.agent_name;
+      ON act.agent_fqn = a.agent_database || '.' || a.agent_schema || '.' || a.agent_name
+    LEFT JOIN _profile_agents pa
+      ON pa.agent_fqn = a.agent_database || '.' || a.agent_schema || '.' || a.agent_name;
     CREATE TABLE IF NOT EXISTS FLEET_AGENT_INVENTORY LIKE _new_agent_inventory;
     INSERT OVERWRITE INTO FLEET_AGENT_INVENTORY SELECT * FROM _new_agent_inventory;
 
@@ -565,6 +713,22 @@ BEGIN
                 REQUEST_ID, AGENT_DATABASE_NAME, AGENT_SCHEMA_NAME, AGENT_NAME,
                 START_TIME, CREDITS_GRANULAR
             FROM SNOWFLAKE.ACCOUNT_USAGE.SNOWFLAKE_COWORK_USAGE_HISTORY
+        ),
+        -- A routed profile request is metered on its own row (its routing and
+        -- answer-synthesis LLM calls). Its credits are folded into the routed
+        -- sub-agent's request (3b-ii) so the question's full cost lands on the one
+        -- turn that is counted; joining on request_id alone would otherwise drop
+        -- that cost, since the profile's turn is no longer in FLEET_TURNS.
+        src_routed AS (
+            SELECT
+                s.surface,
+                COALESCE(r.routed_request_id, s.REQUEST_ID) AS request_id,
+                COALESCE(r.routed_fqn,
+                         s.AGENT_DATABASE_NAME || '.' || s.AGENT_SCHEMA_NAME || '.' || s.AGENT_NAME) AS agent_fqn,
+                s.START_TIME,
+                s.CREDITS_GRANULAR
+            FROM src s
+            LEFT JOIN _routes r ON r.profile_request_id = s.REQUEST_ID
         )
         SELECT
             s.surface,
@@ -572,8 +736,8 @@ BEGIN
             -- request_id keys nested INSIDE CREDITS_GRANULAR are child tool calls
             -- (up to 9 per row) and do not correspond to a turn - joining on those
             -- would lose the turn linkage entirely.
-            s.REQUEST_ID,
-            s.AGENT_DATABASE_NAME || '.' || s.AGENT_SCHEMA_NAME || '.' || s.AGENT_NAME,
+            s.request_id,
+            s.agent_fqn,
             -- START_TIME is TIMESTAMP_LTZ; turns are TIMESTAMP_NTZ in UTC. Without
             -- this conversion every window would be skewed by the session offset.
             CONVERT_TIMEZONE('UTC', s.START_TIME)::TIMESTAMP_NTZ,
@@ -588,7 +752,7 @@ BEGIN
             SUM(COALESCE(mdl.value:"output"::FLOAT, 0)),
             SUM(COALESCE(mdl.value:"cache_read_input"::FLOAT, 0)),
             SUM(COALESCE(mdl.value:"cache_write_input"::FLOAT, 0))
-        FROM src s,
+        FROM src_routed s,
              LATERAL FLATTEN(INPUT => s.CREDITS_GRANULAR) el,
              LATERAL FLATTEN(INPUT => el.value)  req,
              LATERAL FLATTEN(INPUT => req.value) svc,
@@ -614,6 +778,7 @@ BEGIN
     SELECT COUNT(*) INTO n_tokens   FROM FLEET_TOKENS;
     SELECT COUNT(*) INTO n_search   FROM FLEET_SEARCH_REQUESTS;
     SELECT COUNT(*) INTO n_feedback FROM FLEET_FEEDBACK;
+    SELECT COUNT(*) INTO n_routes   FROM FLEET_PROFILE_ROUTES;
 
     CREATE TABLE IF NOT EXISTS FLEET_REFRESH_LOG (
         REFRESHED_AT   TIMESTAMP_NTZ,
@@ -630,13 +795,15 @@ BEGIN
     -- IF NOT EXISTS, so on an existing install it is a no-op and would otherwise
     -- leave the INSERT below failing on an unknown column.
     ALTER TABLE FLEET_REFRESH_LOG ADD COLUMN IF NOT EXISTS N_COST INT;
+    ALTER TABLE FLEET_REFRESH_LOG ADD COLUMN IF NOT EXISTS N_PROFILE_ROUTES INT;
 
     INSERT INTO FLEET_REFRESH_LOG
-        (REFRESHED_AT, N_AGENTS, N_TURNS, N_SPANS, N_TOKENS, N_SEARCH, N_FEEDBACK, N_COST, DURATION_MS)
-    SELECT SYSDATE(), :n_agents, :n_turns, :n_spans, :n_tokens, :n_search, :n_feedback, :n_cost, NULL;
+        (REFRESHED_AT, N_AGENTS, N_TURNS, N_SPANS, N_TOKENS, N_SEARCH, N_FEEDBACK, N_COST, N_PROFILE_ROUTES, DURATION_MS)
+    SELECT SYSDATE(), :n_agents, :n_turns, :n_spans, :n_tokens, :n_search, :n_feedback, :n_cost, :n_routes, NULL;
 
     RETURN 'OK agents=' || :n_agents || ' turns=' || :n_turns || ' spans=' || :n_spans
            || ' tokens=' || :n_tokens || ' search=' || :n_search || ' feedback=' || :n_feedback
+           || ' profile_routes=' || :n_routes
            || ' cost=' || COALESCE(:n_cost::STRING, 'FAILED(check task owner grants)');
 END;
 $$;

@@ -1124,15 +1124,18 @@ WITH tok AS (
   GROUP BY trace_id
 ),
 -- The user's prompt, read live from the root span. Kept out of FLEET_TURNS on
--- purpose so it surfaces without a data-layer rebuild. Exactly one root span per
--- trace (verified: COUNT(*) OVER (PARTITION BY trace_id) = 1 for every trace),
--- so this LEFT JOIN cannot fan out the 25-row result.
+-- purpose so it surfaces without a data-layer rebuild. A trace routed through a
+-- CoWork profile carries TWO root spans (profile + sub-agent), so this is pinned
+-- to one row per trace - the earliest root, i.e. the profile's, which holds the
+-- question as the user asked it. Without the QUALIFY the LEFT JOIN below would
+-- list every routed question twice.
 q AS (
   SELECT TRACE['trace_id']::STRING AS trace_id,
          LEFT(RECORD_ATTRIBUTES['ai.observability.record_root.input']::STRING, 200) AS question_text
   FROM SNOWFLAKE.LOCAL.AI_OBSERVABILITY_EVENTS
   WHERE RECORD['name']::STRING = 'AgentV2RequestResponseInfo'
     AND UPPER(RECORD_ATTRIBUTES['snow.ai.observability.object.type']::STRING) = 'CORTEX AGENT'
+  QUALIFY ROW_NUMBER() OVER (PARTITION BY TRACE['trace_id']::STRING ORDER BY START_TIMESTAMP) = 1
 )
 SELECT t.trace_id AS TRACE_ID, t.turn_end_ts AS TURN_END_TS, t.duration_ms AS DURATION_MS,
        t.user_name AS USER_NAME, t.planning_steps AS PLANNING_STEPS,
