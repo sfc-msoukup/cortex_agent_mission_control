@@ -319,8 +319,9 @@ BEGIN
     WHERE p.is_profile;
 
     -- Profile spans in a routed trace are relabelled to the routed sub-agent;
-    -- the profile's root span is flagged so 3c drops it as a turn. Spans in
-    -- profile traces that did NOT route keep the profile's identity.
+    -- the profile's root span is flagged so 3c drops it as a turn. Profile
+    -- activity that did NOT route (answered directly) is excluded: the fleet
+    -- accounts for core Cortex Agents only, never the profile itself.
     CREATE OR REPLACE TEMPORARY TABLE _ev AS
     SELECT
         e.ts, e.start_ts, e.trace_id, e.span_id, e.parent_span_id, e.span_name,
@@ -333,7 +334,11 @@ BEGIN
     FROM _ev_raw e
     LEFT JOIN _routes r
       ON r.trace_id = e.trace_id
-     AND r.profile_fqn = e.agent_database || '.' || e.agent_schema || '.' || e.agent_name;
+     AND r.profile_fqn = e.agent_database || '.' || e.agent_schema || '.' || e.agent_name
+    WHERE r.trace_id IS NOT NULL
+       OR NOT EXISTS (
+            SELECT 1 FROM _profile_agents pa
+            WHERE pa.agent_fqn = e.agent_database || '.' || e.agent_schema || '.' || e.agent_name);
 
     CREATE TABLE IF NOT EXISTS FLEET_PROFILE_ROUTES LIKE _routes;
     INSERT OVERWRITE INTO FLEET_PROFILE_ROUTES SELECT * FROM _routes;
@@ -595,7 +600,12 @@ BEGIN
     FROM fb
     LEFT JOIN _routes r
       ON r.profile_record_id = fb.record_id
-     AND r.profile_fqn = fb.agent_database || '.' || fb.agent_schema || '.' || fb.agent_name;
+     AND r.profile_fqn = fb.agent_database || '.' || fb.agent_schema || '.' || fb.agent_name
+    -- Feedback on a profile answer that did not route has no core agent to own it.
+    WHERE r.trace_id IS NOT NULL
+       OR NOT EXISTS (
+            SELECT 1 FROM _profile_agents pa
+            WHERE pa.agent_fqn = fb.agent_database || '.' || fb.agent_schema || '.' || fb.agent_name);
     CREATE TABLE IF NOT EXISTS FLEET_FEEDBACK LIKE _new_feedback;
     INSERT OVERWRITE INTO FLEET_FEEDBACK SELECT * FROM _new_feedback;
 
@@ -646,11 +656,7 @@ BEGIN
         a.agent_database || '.' || a.agent_schema || '.' || a.agent_name AS agent_fqn,
         a.agent_owner,
         a.agent_comment,
-        -- Profiles stay in the inventory so questions they answered directly
-        -- remain visible; the suffix tells them apart from the agents they route
-        -- to, since their routed traffic is counted under those agents (3b-ii).
-        COALESCE(a.profile_json['display_name']::STRING, a.agent_name)
-            || IFF(pa.agent_fqn IS NOT NULL, ' (CoWork profile)', '')    AS display_name,
+        COALESCE(a.profile_json['display_name']::STRING, a.agent_name)   AS display_name,
         a.profile_json['color']::STRING                                  AS profile_color,
         a.created_on,
         COALESCE(act.turns_total, 0)      AS turns_total,
@@ -662,8 +668,11 @@ BEGIN
     FROM _agents_raw a
     LEFT JOIN activity act
       ON act.agent_fqn = a.agent_database || '.' || a.agent_schema || '.' || a.agent_name
-    LEFT JOIN _profile_agents pa
-      ON pa.agent_fqn = a.agent_database || '.' || a.agent_schema || '.' || a.agent_name;
+    -- Profiles are routers, not agents of record: their routed work is counted
+    -- under the sub-agents (3b-ii), so they are left out of the fleet entirely.
+    WHERE NOT EXISTS (
+        SELECT 1 FROM _profile_agents pa
+        WHERE pa.agent_fqn = a.agent_database || '.' || a.agent_schema || '.' || a.agent_name);
     CREATE TABLE IF NOT EXISTS FLEET_AGENT_INVENTORY LIKE _new_agent_inventory;
     INSERT OVERWRITE INTO FLEET_AGENT_INVENTORY SELECT * FROM _new_agent_inventory;
 
@@ -747,6 +756,10 @@ BEGIN
                 s.CREDITS_GRANULAR
             FROM src s
             LEFT JOIN _routes r ON r.profile_request_id = s.REQUEST_ID
+            WHERE r.trace_id IS NOT NULL
+               OR NOT EXISTS (
+                    SELECT 1 FROM _profile_agents pa
+                    WHERE pa.agent_fqn = s.AGENT_DATABASE_NAME || '.' || s.AGENT_SCHEMA_NAME || '.' || s.AGENT_NAME)
         )
         SELECT
             s.surface,
